@@ -1622,7 +1622,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
         // Patch sqlite_schema rows in the MV store to use positive rootpages for the btrees
         // flushed to the physical database.
-        for (sqlite_schema_rowid, (_, row_version)) in self.created_btrees.drain() {
+        for (sqlite_schema_rowid, (table_id, row_version)) in self.created_btrees.drain() {
             let key = RowID {
                 table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
                 row_id: RowKey::Int(sqlite_schema_rowid),
@@ -1633,7 +1633,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 .get(&key)
                 .expect("sqlite_schema row not found");
             let mut row_versions = sqlite_schema_row.value().write();
-            // Patch payload in place (same version id), don't append: a duplicate
+            // Patch payloads in place (same version ids), don't append: a duplicate
             // (id, begin, end) would leave a phantom current version after a later
             // DELETE (which ends only the first match), causing spurious write-write
             // conflicts at commit time.
@@ -1641,19 +1641,40 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             // Only replace the row payload (positive rootpage). Preserve begin/end so a
             // DROP that committed after our snapshot keeps its end stamp — wholesale
             // replace of the collected clone would resurrect the table (#7956).
-            let vid = row_version.id;
-            if let Some(existing) = row_versions.iter_mut().find(|rv| rv.id == vid) {
-                existing.row.data = row_version.row.data;
-                if existing.end().is_some() {
-                    if let Some(identity) = sqlite_schema_btree_identity(existing) {
-                        if identity.root_page > 0 {
-                            self.ended_created_roots.insert(identity.root_page);
-                        }
-                    }
+            let root_page = sqlite_schema_btree_identity(&row_version)
+                .expect("created B-tree has a schema row")
+                .root_page;
+            let mut newest_ended = None;
+            for existing in row_versions.iter_mut() {
+                if existing.id == row_version.id {
+                    existing.row.data = row_version.row.data.clone();
+                } else if sqlite_schema_btree_identity(existing)
+                    .is_some_and(|identity| identity.root_page == i64::from(table_id))
+                {
+                    let payload = ImmutableRecordRef::from_bin_record(existing.row.payload());
+                    let mut values = payload
+                        .get_values_owned()
+                        .expect("sqlite_schema payload is a valid record");
+                    values[3] = Value::from_i64(root_page);
+                    let record = ImmutableRecord::from_values(&values, values.len())
+                        .expect("serializing a valid sqlite_schema record");
+                    existing.row.data = Some(crate::alloc::try_arc_slice_from_slice_in(
+                        record.get_payload(),
+                        self.mvstore.allocator(),
+                    )?);
+                } else {
+                    continue;
                 }
-            } else {
-                self.mvstore
-                    .insert_version_raw(&mut row_versions, row_version)?;
+                newest_ended = Some(existing.end().is_some());
+            }
+            match newest_ended {
+                Some(true) => {
+                    self.ended_created_roots.insert(root_page);
+                }
+                Some(false) => {}
+                None => self
+                    .mvstore
+                    .insert_version_raw(&mut row_versions, row_version)?,
             }
         }
 

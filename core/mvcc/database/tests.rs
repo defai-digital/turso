@@ -22398,6 +22398,233 @@ fn test_passive_checkpoint_preserves_late_dropped_root_tracking() {
     );
 }
 
+fn run_while_checkpoint_creating_t_is_paused(
+    db: &MvccTestDbNoConn,
+    create_sql: &[&str],
+    during: impl FnOnce(),
+) {
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE anchor(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO anchor VALUES (1, 'seed')")
+        .unwrap();
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    for sql in create_sql {
+        setup.execute(*sql).unwrap();
+    }
+    assert!(
+        get_rows(
+            &setup,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+        )[0][0]
+            .as_int()
+            .unwrap()
+            < 0,
+        "t must not have a B-tree before the paused checkpoint"
+    );
+
+    let checkpoint_conn = db.connect();
+    checkpoint_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+    checkpoint_conn.set_yield_injector(Some(injector.clone()));
+    let mut checkpoint = checkpoint_conn
+        .prepare("UPDATE anchor SET v = v WHERE id = 1")
+        .unwrap();
+    let pager_io = checkpoint_conn.get_pager().io.clone();
+    let mut paused = false;
+    for _ in 0..200_000 {
+        match checkpoint.step().unwrap() {
+            crate::StepResult::IO | crate::StepResult::Yield => {
+                if injector.is_empty() {
+                    paused = true;
+                    break;
+                }
+                pager_io.step().unwrap();
+            }
+            crate::StepResult::Done => break,
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    assert!(paused, "the checkpoint must pause before its pager commit");
+
+    during();
+
+    checkpoint.run_ignore_rows().unwrap();
+    checkpoint_conn.set_yield_injector(None);
+}
+
+#[test]
+fn test_followup_checkpoint_keeps_table_altered_during_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'before-alter')",
+        ],
+        || {
+            alter
+                .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'added'")
+                .unwrap();
+        },
+    );
+
+    let expected = vec![vec![
+        Value::from_i64(1),
+        Value::build_text("before-alter"),
+        Value::build_text("added"),
+    ]];
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    assert_eq!(get_rows(&observer, "SELECT id, v, extra FROM t"), expected);
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(get_rows(&observer, "SELECT id, v, extra FROM t"), expected);
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(get_rows(&reopened, "SELECT id, v, extra FROM t"), expected);
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+#[test]
+fn test_followup_checkpoint_keeps_index_rewritten_during_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE x(a)",
+            "DROP TABLE x",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE INDEX t_v ON t(v)",
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO u VALUES (7, 'uu')",
+        ],
+        || {
+            alter.execute("ALTER TABLE t RENAME COLUMN v TO w").unwrap();
+        },
+    );
+
+    let expected = vec![vec![Value::from_i64(2), Value::build_text("b")]];
+    let u_rows = vec![vec![Value::from_i64(7), Value::build_text("uu")]];
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(
+        get_rows(&observer, "SELECT id, w FROM t WHERE w = 'b'"),
+        expected
+    );
+    assert_eq!(get_rows(&observer, "SELECT id, v FROM u"), u_rows);
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(
+        get_rows(&reopened, "SELECT id, w FROM t WHERE w = 'b'"),
+        expected
+    );
+    assert_eq!(
+        get_rows(
+            &reopened,
+            "SELECT count(*) FROM t INDEXED BY t_v WHERE w > ''"
+        ),
+        vec![vec![Value::from_i64(2)]]
+    );
+    assert_eq!(get_rows(&reopened, "SELECT id, v FROM u"), u_rows);
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+#[test]
+fn test_followup_checkpoint_keeps_table_after_uncommitted_alter_during_checkpoint() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+        let alter = db.connect();
+        run_while_checkpoint_creating_t_is_paused(
+            &db,
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+                "INSERT INTO t VALUES (1, 'kept')",
+            ],
+            || {
+                alter.execute("BEGIN IMMEDIATE").unwrap();
+                alter
+                    .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'added'")
+                    .unwrap();
+            },
+        );
+        alter.execute(end).unwrap();
+
+        let ok = vec![vec![Value::build_text("ok")]];
+        let observer = db.connect();
+        observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(
+            get_rows(&observer, "SELECT id, v FROM t"),
+            vec![vec![Value::from_i64(1), Value::build_text("kept")]],
+            "{end}"
+        );
+        assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok, "{end}");
+        drop(observer);
+        drop(alter);
+
+        db.restart();
+        let reopened = db.connect();
+        assert_eq!(
+            get_rows(&reopened, "SELECT id, v FROM t"),
+            vec![vec![Value::from_i64(1), Value::build_text("kept")]],
+            "{end}"
+        );
+        assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok, "{end}");
+    }
+}
+
+#[test]
+fn test_followup_checkpoint_frees_table_altered_during_checkpoint_then_dropped() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+        || {
+            alter
+                .execute("ALTER TABLE t ADD COLUMN extra TEXT")
+                .unwrap();
+        },
+    );
+    alter.execute("DROP TABLE t").unwrap();
+
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(
+        get_rows(&reopened, "SELECT name FROM sqlite_schema WHERE name = 't'"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
 /// Unlocking before `on_checkpoint_end` races writers and the next checkpoint.
 #[test]
 fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
