@@ -2096,6 +2096,12 @@ pub fn translate_drop_table(
                     is_index: false,
                 });
                 program.preassign_label_to_next_insn(temp_end_label);
+                program.emit_insn(Insn::SetCookie {
+                    db: crate::TEMP_DB_ID,
+                    cookie: Cookie::SchemaVersion,
+                    value: (temp_schema_cookie + 1) as i32,
+                    p5: 0,
+                });
             }
         }
     }

@@ -216,3 +216,41 @@ expect {
     index|drop_b_idx
     table|drop_b
 }
+
+test rollback-drop-table-restores-temp-trigger {
+    CREATE TABLE restored_t (id INTEGER PRIMARY KEY);
+    CREATE TABLE restored_log (id INTEGER);
+    CREATE TEMP TRIGGER restored_trigger AFTER DELETE ON main.restored_t BEGIN
+        INSERT INTO restored_log VALUES (OLD.id);
+    END;
+    INSERT INTO restored_t VALUES (17);
+    BEGIN;
+    DROP TABLE restored_t;
+    ROLLBACK;
+    DELETE FROM restored_t;
+    SELECT id FROM restored_log;
+    SELECT name FROM temp.sqlite_schema WHERE name = 'restored_trigger';
+}
+expect {
+    17
+    restored_trigger
+}
+
+test rollback-drop-attached-table-restores-temp-trigger {
+    ATTACH ':memory:' AS temp_trigger_aux;
+    CREATE TABLE temp_trigger_aux.restored_t (id INTEGER PRIMARY KEY);
+    CREATE TABLE temp_trigger_aux.restored_log (id INTEGER);
+    CREATE TEMP TRIGGER restored_trigger AFTER INSERT ON temp_trigger_aux.restored_t BEGIN
+        INSERT INTO restored_log VALUES (NEW.id);
+    END;
+    BEGIN;
+    DROP TABLE IF EXISTS temp_trigger_aux.restored_t;
+    ROLLBACK;
+    INSERT INTO temp_trigger_aux.restored_t VALUES (19);
+    SELECT id FROM temp_trigger_aux.restored_log;
+    SELECT name FROM temp.sqlite_schema WHERE name = 'restored_trigger';
+}
+expect {
+    19
+    restored_trigger
+}
