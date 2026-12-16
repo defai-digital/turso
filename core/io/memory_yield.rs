@@ -402,6 +402,85 @@ mod tests {
     }
 
     #[test]
+    fn commit_that_waits_for_io_resets_cdc_transaction_id() {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+        let db = Database::open_file(io.clone(), "cdc_commit_yield.db", Arc::new(SqliteDialect))
+            .expect("open CDC database");
+        let conn = db.connect().expect("connect CDC database");
+        conn.execute("CREATE TABLE t(x)").expect("create table");
+        conn.execute("PRAGMA capture_data_changes_conn('id')")
+            .expect("enable CDC");
+
+        for value in [1, 2] {
+            conn.execute("BEGIN").expect("begin transaction");
+            conn.execute(format!("INSERT INTO t VALUES ({value})"))
+                .expect("insert row");
+            assert!(
+                conn.get_cdc_transaction_id() >= 0,
+                "insert must set the CDC ID"
+            );
+            assert!(
+                run_write(&conn, io.as_ref(), "COMMIT") > 0,
+                "COMMIT must wait for I/O"
+            );
+            assert_eq!(conn.get_cdc_transaction_id(), -1);
+        }
+    }
+
+    #[test]
+    fn release_that_waits_for_io_clears_main_pager_savepoint() {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+        let db = Database::open_file_with_flags(
+            io.clone(),
+            "release_yield.db",
+            OpenFlags::Create,
+            crate::DatabaseOpts::new().with_attach(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .expect("open main database");
+        let conn = db.connect().expect("connect main database");
+        conn.execute("ATTACH 'release_yield_aux.db' AS aux")
+            .expect("attach auxiliary database");
+        conn.execute("CREATE TABLE aux.t(x)")
+            .expect("create auxiliary table");
+
+        conn.execute("SAVEPOINT a")
+            .expect("start first transaction");
+        conn.execute("INSERT INTO aux.t VALUES (1)")
+            .expect("write auxiliary database");
+        assert!(
+            run_write(&conn, io.as_ref(), "RELEASE a") > 0,
+            "RELEASE must wait for I/O"
+        );
+        assert!(conn.get_auto_commit(), "RELEASE a must commit");
+
+        conn.execute("SAVEPOINT b")
+            .expect("start second transaction");
+        conn.execute("INSERT INTO aux.t VALUES (2)")
+            .expect("write auxiliary database again");
+        run_write(&conn, io.as_ref(), "RELEASE b");
+        assert!(conn.get_auto_commit(), "RELEASE b must commit");
+    }
+
+    fn run_write(conn: &Arc<crate::Connection>, io: &dyn IO, sql: &str) -> usize {
+        let mut stmt = conn.prepare(sql).expect("prepare transaction control");
+        let mut waits = 0;
+        loop {
+            match stmt.step().expect("step transaction control") {
+                StepResult::IO => {
+                    waits += 1;
+                    io.step().expect("complete deferred I/O");
+                }
+                StepResult::Done => return waits,
+                other => panic!("unexpected step result: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn journal_mode_mvcc_bootstrap_yields_without_internal_step() {
         #[allow(clippy::arc_with_non_send_sync)]
         let io = Arc::new(StepGuardedIO::new());

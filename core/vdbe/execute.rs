@@ -5240,7 +5240,6 @@ pub fn op_auto_commit(
     // checking the main DB is sufficient to choose the MVCC vs WAL path.
     let mv_store = program.connection.mv_store();
     let conn = program.connection.clone();
-    let fk_on = conn.foreign_keys_enabled();
     let had_autocommit = conn.auto_commit.load(Ordering::SeqCst); // true, not in tx
 
     // Drive any multi-step commit/rollback that's already in progress.
@@ -5250,25 +5249,11 @@ pub fn op_auto_commit(
     if !matches!(state.commit_state, CommitState::Ready) {
         let res = program.commit_txn(pager.clone(), state, mv_store.as_ref(), *rollback);
         let res = state.done_or_suspend(res);
-        // Only clear after a final, successful non-rollback COMMIT.
-        if fk_on
-            && !*rollback
-            && matches!(
-                res,
-                Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
-            )
-        {
-            conn.clear_deferred_foreign_key_violations();
-        }
         if matches!(
             res,
             Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
         ) {
-            if !*rollback {
-                conn.index_methods_on_transaction_committed();
-            }
-            conn.clear_tx_poison();
-            conn.clear_named_savepoints();
+            finish_explicit_transaction(&conn, pager, mv_store.is_some(), *rollback)?;
         }
         return res;
     }
@@ -5396,8 +5381,18 @@ pub fn op_auto_commit(
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
+    finish_explicit_transaction(&conn, pager, mv_store.is_some(), *rollback)?;
 
-    if mv_store.is_none() {
+    Ok(res)
+}
+
+fn finish_explicit_transaction(
+    conn: &Connection,
+    pager: &Pager,
+    mvcc: bool,
+    rolled_back: bool,
+) -> Result<()> {
+    if !mvcc {
         pager.clear_savepoints()?;
         // Non-main pagers (temp + attached) accumulate savepoints from the
         // mirror path; they're not cleared by the main pager's commit/
@@ -5414,19 +5409,19 @@ pub fn op_auto_commit(
     }
 
     // Clear deferred FK counters only after FINAL success of COMMIT/ROLLBACK.
-    if fk_on {
+    if conn.foreign_keys_enabled() {
         conn.clear_deferred_foreign_key_violations();
     }
 
     // Reset CDC transaction ID after successful COMMIT or ROLLBACK.
     conn.set_cdc_transaction_id(-1);
-    if matches!(tx_op, TxOp::Commit) {
+    if !rolled_back {
         conn.index_methods_on_transaction_committed();
     }
     conn.clear_tx_poison();
     conn.clear_named_savepoints();
 
-    Ok(res)
+    Ok(())
 }
 
 pub fn op_savepoint(
