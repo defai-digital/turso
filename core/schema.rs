@@ -945,6 +945,9 @@ impl Schema {
     /// Only use this for operations that aren't column-scoped (e.g. DROP TYPE,
     /// CREATE TABLE validation, CAST).
     pub fn get_type_def_unchecked(&self, type_name: &str) -> Option<&Arc<TypeDef>> {
+        if self.type_registry.is_empty() {
+            return None;
+        }
         self.type_registry.get(&type_name.to_lowercase())
     }
 
