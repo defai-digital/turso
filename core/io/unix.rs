@@ -395,7 +395,7 @@ impl File for UnixFile {
         }
 
         let total_size: usize = buffers.iter().map(|b| b.as_slice().len()).sum();
-        let mut iov: Vec<libc::iovec> = Vec::with_capacity(MAX_IOV);
+        let mut iov: Vec<libc::iovec> = Vec::with_capacity(buffers.len().min(MAX_IOV));
         let mut buf_idx = 0;
         let mut buf_offset = 0;
         let mut total_written = 0usize;
