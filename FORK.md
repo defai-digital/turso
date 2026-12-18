@@ -75,11 +75,20 @@ Run on 2026-12-18, macOS arm64, Rust 1.100.1.
 | `cargo test --locked -p turso_parser` | 30 passed |
 | `temp_trigger.sqltest`, Rust backend, WAL | 16 passed |
 | `temp_trigger.sqltest`, Rust backend, MVCC | 16 passed |
+| Full `sqlite-sqltests` corpus, Rust backend, WAL | 13,913 passed, 5 skipped |
+| Full `sqlite-sqltests` corpus, Rust backend, MVCC | 13,639 passed, 279 skipped |
+| Full `turso-sqltests` corpus, Rust backend, WAL | 1,627 passed, 341 skipped |
+| Full `turso-sqltests` corpus, Rust backend, MVCC | 1,479 passed, 489 skipped |
 | AkiDB-S 1.1.0, `cargo test --all-features` | 153 passed |
 | AkiDB-S 1.1.0, `--no-default-features --features bundled,interfaces` | 40 passed |
 | AkiDB-S 1.1.0, Clippy with `-D warnings` | Passed |
 | AkiDB-S `turso` probe, recovery at `pending`, `commit`, `committed` and `checkpoint`, and the 4 by 20 workload | All CI assertions held |
 | `cargo test --locked -p turso_core --lib --features io_memory_yield` | See the next section |
+
+The four full corpus rows ran at `1b4cafe5a`. `v0.8.4` with only the `fts`
+build fix applied gave the same counts, except 13,911 and 13,637 passed in
+`sqlite-sqltests`: the two extra tests here are the TEMP trigger cases that
+`84b46d7a9` adds. Nothing that passes at the base fails on the fork.
 
 ## Core unit tests
 
@@ -112,6 +121,5 @@ host. They passed in the run above and in three more full runs at
 
 - Windows x64 and Ubuntu AMD64 runs. ADR-0004 requires every platform in the
   AkiDB-S matrix before the product depends on this fork.
-- The full SQL conformance suite. Only the TEMP trigger file was run here.
 - The simulator and fuzz targets.
 - A 24-hour soak of AkiDB-S on the fork.
