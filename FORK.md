@@ -104,8 +104,9 @@ registry, so AkiDB-S was not exposed to this.
 
 One thing stays open. Child-process tests in `multiprocess_tests` timed out
 after 60 seconds in two earlier full runs, while other builds shared the
-host. They passed in the run above. They have not been run on a quiet host
-or under deliberate load.
+host. They passed in the run above and in three more full runs at
+`c9ead2b65` on a quieter host, at a load average between 5 and 11, each with
+2,528 passed and 17 ignored. They have not been run under deliberate load.
 
 ## Not done yet
 
