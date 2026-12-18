@@ -38,6 +38,7 @@ Every entry so far adapts an upstream commit to the 0.8.4 code.
 | `adaf5e0fa` | Type lookup skips lowercasing when no custom type is registered | `7b9396eec576` | 8,000 fewer allocations across 1,000 prepared eight-column `INSERT` statements |
 | `2513b246c` | `turso_core` builds with the `fts` feature on Rust 1.100.1 | `28972ff38240` | `cargo check -p turso_core --features fts`, and the SQL conformance runner builds |
 | `5bb79b033` | Toolchain pinned to Rust 1.100.1 | New here | The checks below ran on this compiler |
+| `9bceb1da8` | Unit tests that simulate a restart remove only their own entry from the process-wide database registry. Before, they cleared the whole registry and broke tests running beside them. Test code only. | `c7588f4036d8` | `mvcc::database::tests::` passed 40 of 40 runs. It failed 5 of 42 before. |
 
 ## Build AkiDB-S against this fork
 
@@ -80,40 +81,31 @@ Run on 2026-12-18, macOS arm64, Rust 1.100.1.
 | AkiDB-S `turso` probe, recovery at `pending`, `commit`, `committed` and `checkpoint`, and the 4 by 20 workload | All CI assertions held |
 | `cargo test --locked -p turso_core --lib --features io_memory_yield` | See the next section |
 
-## Core unit tests are not yet stable
+## Core unit tests
 
 `cargo test --locked -p turso_core --lib --features io_memory_yield` runs
-2,545 tests. One run passed with 2,528 passed and 17 ignored. Two other runs
-aborted. The host was busy with unrelated work during all of them, at a load
-average between 11 and 21.
+2,545 tests. At `9bceb1da8` one full run passed with 2,528 passed and 17 ignored,
+at a host load average near 10. `mvcc::database::tests::` then passed 40 of
+40 runs. `9bceb1da8` changes test code only, so the other results in the table
+above still apply.
 
-Two things failed.
+Before `9bceb1da8` the run was not stable.
+`mvcc::database::tests::attached_reader_does_not_pin_read_mark_until_checkpoint_gate_is_available`
+passed alone and failed beside the other tests in its module, in 5 of 42
+module runs on this fork and 2 of 42 at `v0.8.4`. Each failure aborted the
+test process.
 
-- `mvcc::database::tests::attached_reader_does_not_pin_read_mark_until_checkpoint_gate_is_available`
-  is an upstream test that 0.8.4 already contains. It expects `Busy` and gets
-  a row. The pager then asserts `dirty pages should be empty for read txn`
-  inside a destructor, which aborts the process and ends the whole run.
-- Three `multiprocess_tests::*_child_process` tests timed out after 60
-  seconds waiting for their start file. These failed only in the runs that
-  shared the host with other builds.
+The cause was in the tests. 32 sites cleared the whole process-wide database
+registry to simulate a restart. Unit tests run as threads of one process, so
+a clear in one test removed the entry another test had just registered. The
+attached-reader test then opened a second `Database` for the same file and
+read a row where it expected `Busy`. Product code does not clear the
+registry, so AkiDB-S was not exposed to this.
 
-The MVCC test passes alone and fails next to the other tests in its module.
-
-| Build | Test alone | With `mvcc::database::tests::`, alternating runs |
-| --- | --- | --- |
-| This fork at `5bb79b033` | 40 of 40 passed | 37 of 42 passed |
-| `v0.8.4` plus the one-line test build fix from `76de43794` | Not run | 40 of 42 passed |
-
-Every failure in both builds was this test with the same two panics. The
-failure is present at the base. These counts do not show whether the fork
-makes it more frequent, and the cause has not been found. An earlier
-unpaired series on the fork failed 3 of 6. Unmodified `v0.8.4` could not be
-measured, because its test build does not compile with `io_memory_yield`
-alone.
-
-Treat this as open before AkiDB-S depends on the fork. A test that passes
-alone and fails beside others in one process points at shared process state,
-and AkiDB-S runs several connections in one process.
+One thing stays open. Child-process tests in `multiprocess_tests` timed out
+after 60 seconds in two earlier full runs, while other builds shared the
+host. They passed in the run above. They have not been run on a quiet host
+or under deliberate load.
 
 ## Not done yet
 
